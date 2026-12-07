@@ -29,12 +29,12 @@ mediate(
 }
 \arguments{
 \item{model.m}{a fitted model object for mediator.  Can be of class 'lm', 
-'polr', 'bayespolr', 'glm', 'bayesglm', 'gam', 'rq', 'survreg', or
-'merMod'.}
+'polr', 'bayespolr', 'glm', 'bayesglm', 'gam', 'rq', 'survreg', 'merMod',
+or 'fixest' (\code{feols} or \code{fepois}).}
 
 \item{model.y}{a fitted model object for outcome.  Can be of class 'lm', 
-'polr', 'bayespolr', 'glm', 'bayesglm', 'gam', 'vglm', 'rq', 'survreg', or 
-'merMod'.}
+'polr', 'bayespolr', 'glm', 'bayesglm', 'gam', 'vglm', 'rq', 'survreg',
+'merMod', or 'fixest' (\code{feols} or \code{fepois}).}
 
 \item{sims}{number of Monte Carlo draws for nonparametric bootstrap or 
 quasi-Bayesian approximation.}
@@ -105,7 +105,11 @@ group are different and the user is interested in the mediate output based
 on the mediator group, then set group.out to the group name used in the 
 mediator merMod model. If a merMod function is applied to only one of the 
 mediator or the outcome, group.out is automatically set to the group name 
-used in the merMod model.}
+used in the merMod model. For \code{fixest} models where the mediator is
+estimated at a coarser group level than the outcome (e.g., zone-month vs.
+dyad-month), \code{group.out} may optionally be a character vector or
+one-sided formula naming the joining key column(s); if \code{NULL}, keys
+are auto-detected from \code{model.m}'s fixed effects.}
 
 \item{use_speed}{a logical value indicating whether, if nonparametric 
 bootstrap is used, \code{lm} and \code{glm} models should be re-fit using 
@@ -279,11 +283,22 @@ This is the workhorse function for estimating causal mediation
   when data does not come from a simple random sample, for example.
   
   As of version 4.0, the mediator model can be of either 'lm', 'glm' (or 
-  `bayesglm'), 'polr' (or `bayespolr'), 'gam', 'rq', `survreg', or `merMod' 
-  class, corresponding respectively to the linear regression models, 
-  generalized linear models, ordered response models, generalized additive 
-  models, quantile regression models, parametric duration models, or 
-  multilevel models.. For binary response models, the 'mediator' must be a 
+  `bayesglm'), 'polr' (or `bayespolr'), 'gam', 'rq', `survreg', `merMod', or
+  `fixest' (`feols` or `fepois`) class, corresponding respectively to linear
+  regression models, generalized linear models, ordered response models,
+  generalized additive models, quantile regression models, parametric
+  duration models, multilevel models, or high-dimensional fixed-effects
+  linear/Poisson models. For `fixest' models, the variance-covariance matrix
+  stored in the fitted object (e.g., clustered or Conley standard errors) is
+  used by default when `boot = FALSE', `robustSE = FALSE', and `cluster = NULL';
+  observations dropped by `fepois' solely due to all-zero fixed-effect
+  separation are treated as structural zeros (`mu = 0`) on the common
+  non-missing, non-singleton sample; interaction terms written directly in
+  the formula (e.g., `treat = "ln_tin:orig_ln_n_3t"') are supported without
+  manually creating product columns; and a coarser group-level mediator
+  model (e.g., zone-month) can be paired with a finer outcome model (e.g.,
+  dyad-month) by passing joining column names in `group.out' or letting
+  `mediate' auto-detect them from `model.m''s fixed effects. For binary response models, the 'mediator' must be a 
   numeric variable with values 0 or 1 as opposed to a factor. 
   Quasi-likelihood-based inferences are not allowed for the mediator model 
   because the functional form must be exactly specified for the estimation 

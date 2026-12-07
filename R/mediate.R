@@ -46,11 +46,22 @@
 #'   when data does not come from a simple random sample, for example.
 #'   
 #'   As of version 4.0, the mediator model can be of either 'lm', 'glm' (or 
-#'   `bayesglm'), 'polr' (or `bayespolr'), 'gam', 'rq', `survreg', or `merMod' 
-#'   class, corresponding respectively to the linear regression models, 
-#'   generalized linear models, ordered response models, generalized additive 
-#'   models, quantile regression models, parametric duration models, or 
-#'   multilevel models.. For binary response models, the 'mediator' must be a 
+#'   `bayesglm'), 'polr' (or `bayespolr'), 'gam', 'rq', `survreg', `merMod', or
+#'   `fixest' (`feols` or `fepois`) class, corresponding respectively to linear
+#'   regression models, generalized linear models, ordered response models,
+#'   generalized additive models, quantile regression models, parametric
+#'   duration models, multilevel models, or high-dimensional fixed-effects
+#'   linear/Poisson models. For `fixest' models, the variance-covariance matrix
+#'   stored in the fitted object (e.g., clustered or Conley standard errors) is
+#'   used by default when `boot = FALSE', `robustSE = FALSE', and `cluster = NULL';
+#'   observations dropped by `fepois' solely due to all-zero fixed-effect
+#'   separation are treated as structural zeros (`mu = 0`) on the common
+#'   non-missing, non-singleton sample; interaction terms written directly in
+#'   the formula (e.g., `treat = "ln_tin:orig_ln_n_3t"') are supported without
+#'   manually creating product columns; and a coarser group-level mediator
+#'   model (e.g., zone-month) can be paired with a finer outcome model (e.g.,
+#'   dyad-month) by passing joining column names in `group.out' or letting
+#'   `mediate' auto-detect them from `model.m''s fixed effects. For binary response models, the 'mediator' must be a 
 #'   numeric variable with values 0 or 1 as opposed to a factor. 
 #'   Quasi-likelihood-based inferences are not allowed for the mediator model 
 #'   because the functional form must be exactly specified for the estimation 
@@ -100,11 +111,11 @@
 #'   etc. and to \eqn{t_1}{t1} for 'd1', 'z1', etc.
 #'   
 #' @param model.m a fitted model object for mediator.  Can be of class 'lm', 
-#'   'polr', 'bayespolr', 'glm', 'bayesglm', 'gam', 'rq', 'survreg', or
-#'   'merMod'.
+#'   'polr', 'bayespolr', 'glm', 'bayesglm', 'gam', 'rq', 'survreg', 'merMod',
+#'   or 'fixest' (\code{feols} or \code{fepois}).
 #' @param model.y a fitted model object for outcome.  Can be of class 'lm', 
-#'   'polr', 'bayespolr', 'glm', 'bayesglm', 'gam', 'vglm', 'rq', 'survreg', or 
-#'   'merMod'.
+#'   'polr', 'bayespolr', 'glm', 'bayesglm', 'gam', 'vglm', 'rq', 'survreg',
+#'   'merMod', or 'fixest' (\code{feols} or \code{fepois}).
 #' @param sims number of Monte Carlo draws for nonparametric bootstrap or 
 #'   quasi-Bayesian approximation.
 #' @param boot a logical value. if 'FALSE' a quasi-Bayesian approximation is 
@@ -159,7 +170,11 @@
 #'   on the mediator group, then set group.out to the group name used in the 
 #'   mediator merMod model. If a merMod function is applied to only one of the 
 #'   mediator or the outcome, group.out is automatically set to the group name 
-#'   used in the merMod model.
+#'   used in the merMod model. For \code{fixest} models where the mediator is
+#'   estimated at a coarser group level than the outcome (e.g., zone-month vs.
+#'   dyad-month), \code{group.out} may optionally be a character vector or
+#'   one-sided formula naming the joining key column(s); if \code{NULL}, keys
+#'   are auto-detected from \code{model.m}'s fixed effects.
 #' @param use_speed a logical value indicating whether, if nonparametric 
 #'   bootstrap is used, \code{lm} and \code{glm} models should be re-fit using 
 #'   functions from the \code{speedglm} package. Ignored if 'boot' is 'FALSE' or
@@ -494,39 +509,58 @@ mediate <- function(model.m, model.y, sims = 1000,
   if(boot.ci.type != "bca" & boot.ci.type != "perc"){
       stop("choose either `bca' or `perc' for boot.ci.type")
   }
+
+  # Save user-supplied group.out for fixest group-level mediators
+  group.out.user <- group.out
+
+  # Validate fixest / fixest_multi models early
+  validate_fixest_model(model.m, role = "mediator", treat = treat,
+                        covariates = covariates)
+  validate_fixest_model(model.y, role = "outcome", treat = treat,
+                        mediator = mediator, covariates = covariates)
   
   # Drop observations not common to both mediator and outcome models
   if(dropobs){
-    odata.m <- model.frame(model.m)
-    odata.y <- model.frame(model.y)
-    if(!is.null(cluster)){
-      if(is.null(row.names(cluster)) &
-           (nrow(odata.m)!=length(cluster) | nrow(odata.y)!=length(cluster))
-      ){
-        warning("cluster IDs may not correctly match original observations due to missing data")
+    if(inherits(model.m, "fixest") || inherits(model.y, "fixest")){
+      fx_drop <- fixest_dropobs(model.m, model.y, cluster = cluster,
+                                treat = treat, mediator = mediator,
+                                group.out = group.out.user,
+                                call_env = parent.frame())
+      model.m <- fx_drop$model.m
+      model.y <- fx_drop$model.y
+      cluster <- fx_drop$cluster
+    } else {
+      odata.m <- model.frame(model.m)
+      odata.y <- model.frame(model.y)
+      if(!is.null(cluster)){
+        if(is.null(row.names(cluster)) &
+             (nrow(odata.m)!=length(cluster) | nrow(odata.y)!=length(cluster))
+        ){
+          warning("cluster IDs may not correctly match original observations due to missing data")
+        }
+        odata.y <- merge(odata.y, as.data.frame(cluster), sort=FALSE,
+                         by="row.names")
+        rownames(odata.y) <- odata.y$Row.names
+        odata.y <- odata.y[,-1L]
       }
-      odata.y <- merge(odata.y, as.data.frame(cluster), sort=FALSE,
-                       by="row.names")
-      rownames(odata.y) <- odata.y$Row.names
-      odata.y <- odata.y[,-1L]
-    }
-    newdata <- merge(odata.m, odata.y, sort=FALSE,
-                     by=c("row.names", intersect(names(odata.m), names(odata.y))))
-    rownames(newdata) <- newdata$Row.names
-    newdata <- newdata[,-1L]
-    rm(odata.m, odata.y)
-    
-    Call.M <- getCall(model.m)
-    Call.Y <- getCall(model.y)
-    
-    Call.M$data <- Call.Y$data <- newdata
-    if(c("(weights)") %in% names(newdata)){
-      Call.M$weights <- Call.Y$weights <- model.weights(newdata)
-    }
-    model.m <- eval.parent(Call.M)
-    model.y <- eval.parent(Call.Y)
-    if(!is.null(cluster)){
-      cluster <- factor(newdata[, ncol(newdata)])  # factor drops missing levels
+      newdata <- merge(odata.m, odata.y, sort=FALSE,
+                       by=c("row.names", intersect(names(odata.m), names(odata.y))))
+      rownames(newdata) <- newdata$Row.names
+      newdata <- newdata[,-1L]
+      rm(odata.m, odata.y)
+      
+      Call.M <- getCall(model.m)
+      Call.Y <- getCall(model.y)
+      
+      Call.M$data <- Call.Y$data <- newdata
+      if(c("(weights)") %in% names(newdata)){
+        Call.M$weights <- Call.Y$weights <- model.weights(newdata)
+      }
+      model.m <- eval.parent(Call.M)
+      model.y <- eval.parent(Call.Y)
+      if(!is.null(cluster)){
+        cluster <- factor(newdata[, ncol(newdata)])  # factor drops missing levels
+      }
     }
   }
   
@@ -546,6 +580,12 @@ mediate <- function(model.m, model.y, sims = 1000,
   isSurvreg.m <- inherits(model.m, "survreg")
   isMer.y <- inherits(model.y, "merMod") # Note lmer and glmer do not inherit "lm" and "glm"
   isMer.m <- inherits(model.m, "merMod") # Note lmer and glmer do not inherit "lm" and "glm"
+  isFixest.y <- inherits(model.y, "fixest")
+  isFixest.m <- inherits(model.m, "fixest")
+  isFeols.y <- is_fixest_feols(model.y)
+  isFeols.m <- is_fixest_feols(model.m)
+  isFepois.y <- is_fixest_fepois(model.y)
+  isFepois.m <- is_fixest_fepois(model.m)
   
   # Record family and link of model.m if glmer 
   if(isMer.m && class(model.m)[[1]] == "glmerMod"){
@@ -596,6 +636,11 @@ mediate <- function(model.m, model.y, sims = 1000,
   if(isMer.m && class(model.m)[[1]] == "glmerMod"){
     FamilyM <- M.fun$family
   }
+
+  # Record family of model.m if fepois
+  if(isFepois.m){
+    FamilyM <- "poisson"
+  }
   
   # Record vfamily of model.y if vglm (currently only tobit)
   if(isVglm.y){
@@ -612,30 +657,103 @@ mediate <- function(model.m, model.y, sims = 1000,
   }
   
   # Model frames for M and Y models
-  m.data <- model.frame(model.m)  # Call.M$data
-  y.data <- model.frame(model.y)  # Call.Y$data
+  orig.m <- samp.m <- weights.fx.m <- NULL
+  orig.y <- samp.y <- weights.fx.y <- NULL
+  nobs_origin.m <- if(isFixest.m) model.m$nobs_origin else NULL
+  nobs_origin.y <- if(isFixest.y) model.y$nobs_origin else NULL
+
+  treat_extra_vars <- unique(fixest_part_base_var(fixest_split_colon(treat)))
+  cl_extra_vars <- if(inherits(cluster, "formula")) all.vars(cluster) else if(is.character(cluster)) cluster else character(0)
+  grp_extra_vars <- if(inherits(group.out.user, "formula")) all.vars(group.out.user) else if(is.character(group.out.user)) group.out.user else character(0)
+
+  isPanelLag.m.fx <- isFixest.m && fixest_has_panel_lag(model.m)
+  isPanelLag.fx <- isFixest.y && fixest_has_panel_lag(model.y)
+  panel.m <- NULL
+  panel.y <- NULL
+
+  if(isFixest.m) orig.m <- fixest_orig_data_ref(model.m)
+  if(isFixest.y) orig.y <- fixest_orig_data_ref(model.y)
+
+  common_id_extra <- if(isFixest.m && isFixest.y && !identical(nobs_origin.m, nobs_origin.y)){
+    intersect(names(orig.m), names(orig.y))
+  } else {
+    character(0)
+  }
+
+  if(isFixest.m){
+    samp.m <- fixest_eval_sample(model.m, orig_data = orig.m)
+    extra_m <- c(treat_extra_vars, mediator, names(covariates), control,
+                 cl_extra_vars, grp_extra_vars, common_id_extra,
+                 if(isPanelLag.m.fx) fixest_panel_id_vars(model.m, orig_df = orig.m),
+                 if(isFixest.y && !is.null(model.y$fml_all$fixef)) all.vars(model.y$fml_all$fixef),
+                 if(isMer.y) names(model.y@flist))
+    cols_m <- fixest_needed_cols(model.m, extra_vars = extra_m)
+    m.data <- fixest_extract_eval_df(orig.m, samp.m$eval_rows, cols = cols_m)
+    if(isPanelLag.m.fx){
+      panel.m <- fixest_extract_eval_df(orig.m, seq_len(nobs_origin.m), cols = cols_m)
+    }
+    weights.fx.m <- fixest_eval_weights(model.m, orig.m, samp.m)
+    if(!is.null(weights.fx.m)){
+      m.data[["(weights)"]] <- weights.fx.m
+    }
+    off.fx.m <- fixest_eval_offset_col(model.m, orig.m, samp.m)
+    if(!is.null(off.fx.m)){
+      m.data[[".fixest_offset"]] <- off.fx.m
+    }
+  } else {
+    m.data <- model.frame(model.m)  # Call.M$data
+  }
+
+  if(isFixest.y){
+    samp.y <- fixest_eval_sample(model.y, orig_data = orig.y)
+    extra_y <- c(treat_extra_vars, mediator, names(covariates), control, outcome,
+                 cl_extra_vars, grp_extra_vars, common_id_extra,
+                 if(isPanelLag.fx) fixest_panel_id_vars(model.y, orig_df = orig.y),
+                 if(isFixest.m && !is.null(model.m$fml_all$fixef)) all.vars(model.m$fml_all$fixef),
+                 if(isFixest.m && (!is.null(model.m$call$panel.id) || !is.null(model.m$panel.id)))
+                   tryCatch(fixest_panel_id_vars(model.m, orig_df = orig.m), error = function(e) character(0)))
+    cols_y <- fixest_needed_cols(model.y, extra_vars = extra_y)
+    y.data <- fixest_extract_eval_df(orig.y, samp.y$eval_rows, cols = cols_y)
+    if(isPanelLag.fx){
+      panel.y <- fixest_extract_eval_df(orig.y, seq_len(nobs_origin.y), cols = cols_y)
+    }
+    weights.fx.y <- fixest_eval_weights(model.y, orig.y, samp.y)
+    if(!is.null(weights.fx.y)){
+      y.data[["(weights)"]] <- weights.fx.y
+    }
+    off.fx.y <- fixest_eval_offset_col(model.y, orig.y, samp.y)
+    if(!is.null(off.fx.y)){
+      y.data[[".fixest_offset"]] <- off.fx.y
+    }
+  } else {
+    y.data <- model.frame(model.y)  # Call.Y$data
+  }
+  # Release full original dataset references early to avoid RAM bloat on large panels
+  rm(orig.m, orig.y)
 
   if(!is.null(cluster)){
-      row.names(m.data) <- 1:nrow(m.data)
-      row.names(y.data) <- 1:nrow(y.data)
-
-      if(!is.null(model.m$weights)){
-          m.weights <- as.data.frame(model.m$weights)
-          m.name <- as.character(model.m$call$weights)  
-          names(m.weights) <- m.name
-          m.data <- cbind(m.data, m.weights)
+      if(!isFixest.m){
+          row.names(m.data) <- 1:nrow(m.data)
+          if(!is.null(model.m$weights)){
+              m.weights <- as.data.frame(model.m$weights)
+              m.name <- as.character(model.m$call$weights)
+              names(m.weights) <- m.name
+              m.data <- cbind(m.data, m.weights)
+          }
       }
-
-      if(!is.null(model.y$weights)){
-          y.weights <- as.data.frame(model.y$weights)
-          y.name <- as.character(model.y$call$weights)  
-          names(y.weights) <- y.name
-          y.data <- cbind(y.data, y.weights)
+      if(!isFixest.y){
+          row.names(y.data) <- 1:nrow(y.data)
+          if(!is.null(model.y$weights)){
+              y.weights <- as.data.frame(model.y$weights)
+              y.name <- as.character(model.y$call$weights)
+              names(y.weights) <- y.name
+              y.data <- cbind(y.data, y.weights)
+          }
       }
   }
 
   # group-level mediator 
-  if(isMer.y & !isMer.m){
+  if(isMer.y & !isMer.m & !isFixest.m){
     m.data <- eval(model.m$call$data, environment(formula(model.m)))  ### add group ID to m.data 
     m.data <- na.omit(m.data)
     y.data <- na.omit(y.data)
@@ -736,18 +854,35 @@ mediate <- function(model.m, model.y, sims = 1000,
   # Numbers of observations and categories
   n.m <- nrow(m.data)
   n.y <- nrow(y.data)
+  isGroupMed.fx <- FALSE
+  grp_map <- NULL
   if(!(isMer.y & !isMer.m)){   ### n.y and n.m are different when group-level mediator is used 
-    if(n.m != n.y){
+    same_origin.fx <- isFixest.m && isFixest.y && identical(nobs_origin.m, nobs_origin.y)
+    lag_subset.fx <- same_origin.fx && isPanelLag.fx && all(samp.y$eval_rows %in% samp.m$eval_rows)
+    if(same_origin.fx && !identical(samp.m$eval_rows, samp.y$eval_rows) && !lag_subset.fx){
+      stop(sprintf("observations do not match between mediator (%d rows) and outcome (%d rows) fixest models after accounting for fepois separated zeros (possibly due to differing NAs or FE singletons); set dropobs = TRUE to refit on common observations",
+                   length(samp.m$eval_rows), length(samp.y$eval_rows)), call. = FALSE)
+    }
+    if(lag_subset.fx){
+      n <- n.y
+    } else if(!isMer.m && !isMer.y && (isFixest.m || isFixest.y) && !same_origin.fx &&
+              (n.m < n.y || !is.null(group.out.user))){
+      grp_map <- fixest_resolve_group_map(model.m, model.y, m.data, y.data,
+                                          treat = treat, mediator = mediator,
+                                          group.out = group.out.user)
+      isGroupMed.fx <- TRUE
+      n <- n.y
+    } else if(n.m != n.y){
       stop("number of observations do not match between mediator and outcome models")
     } else{
       n <- n.m
     }
-    m <- length(na.omit(unique(model.frame(model.m)[,1])))
+    m <- length(na.omit(unique(if(isFixest.m) fixest_lhs_values(model.m, m.data) else model.frame(model.m)[,1])))
   }
   
   # Extracting weights from models
-  weights.m <- model.weights(m.data)
-  weights.y <- model.weights(y.data)
+  weights.m <- if(isFixest.m) weights.fx.m else model.weights(m.data)
+  weights.y <- if(isFixest.y) weights.fx.y else model.weights(y.data)
   
   if(!is.null(weights.m) && isGlm.m && FamilyM == "binomial"){
     message("weights taken as sampling weights, not total number of trials")
@@ -761,8 +896,15 @@ mediate <- function(model.m, model.y, sims = 1000,
   if(is.null(weights.y)){
     weights.y <- rep(1,nrow(y.data))
   }
-  if(!(isMer.y & !isMer.m)){
-    if(!all(weights.m == weights.y)) {
+  if(!(isMer.y & !isMer.m) && !isGroupMed.fx){
+    if(isPanelLag.fx && isFixest.m && identical(nobs_origin.m, nobs_origin.y) &&
+       !identical(samp.m$eval_rows, samp.y$eval_rows)){
+      w_m_sub <- weights.m[match(samp.y$eval_rows, samp.m$eval_rows)]
+      if(!all(w_m_sub == weights.y)){
+        stop("weights on outcome and mediator models not identical")
+      }
+      weights <- weights.y
+    } else if(!all(weights.m == weights.y)) {
       stop("weights on outcome and mediator models not identical")
     } else {
       weights <- weights.m
@@ -771,41 +913,58 @@ mediate <- function(model.m, model.y, sims = 1000,
     weights <- weights.y  ### group-level mediator  
   }
 
-  # Convert character treatment to factor
-  if(is.character(m.data[,treat])){
-    m.data[,treat] <- factor(m.data[,treat])
+  # Parse treatment specification (supports shift-share interaction terms like "a:b" for fixest)
+  treat_spec.m <- if(isFixest.m) fixest_parse_treat(treat, model.m, names(m.data), data_df = m.data, require_in_coef = TRUE) else list(is_interaction = FALSE, raw = treat, parts = treat)
+  treat_spec.y <- if(isFixest.y) fixest_parse_treat(treat, model.y, names(y.data), data_df = y.data, require_in_coef = FALSE) else list(is_interaction = FALSE, raw = treat, parts = treat)
+  isIntTreat <- isTRUE(treat_spec.m$is_interaction) || isTRUE(treat_spec.y$is_interaction)
+  if(isIntTreat && (!isFixest.m || !isFixest.y)){
+    stop("interaction treatment specification ('var1:var2') is only supported when both mediator and outcome models are fixest models", call. = FALSE)
   }
-  if(is.character(y.data[,treat])){
-    y.data[,treat] <- factor(y.data[,treat])
+  if(isFixest.y && !(mediator %in% names(y.data))){
+    stop(sprintf("variable '%s' not found as a column in outcome model data; if '%s' is an interaction or transformation, create it as a column in the dataset before fitting", mediator, mediator), call. = FALSE)
+  }
+
+  if(isIntTreat){
+    isFactorT <- FALSE
+    cat.0 <- control.value
+    cat.1 <- treat.value
+  } else {
+    # Convert character treatment to factor
+    if(is.character(m.data[,treat])){
+      m.data[,treat] <- factor(m.data[,treat])
+    }
+    if(is.character(y.data[,treat])){
+      y.data[,treat] <- factor(y.data[,treat])
+    }
+    
+    # Factor treatment indicator
+    isFactorT.m <- is.factor(m.data[,treat])
+    isFactorT.y <- is.factor(y.data[,treat])
+    if(isFactorT.m != isFactorT.y){
+      stop("treatment variable types differ in mediator and outcome models")
+    } else {
+      isFactorT <- isFactorT.y
+    }
+    
+    if(isFactorT){
+      t.levels <- levels(y.data[,treat])
+      if(treat.value %in% t.levels & control.value %in% t.levels){
+        cat.0 <- control.value
+        cat.1 <- treat.value
+      } else {
+        cat.0 <- t.levels[1]
+        cat.1 <- t.levels[2]
+        warning("treatment and control values do not match factor levels; using ", cat.0, " and ", cat.1, " as control and treatment, respectively")
+      }
+    } else {
+      cat.0 <- control.value
+      cat.1 <- treat.value
+    }
   }
   
   # Convert character mediator to factor
   if(is.character(y.data[,mediator])){
     y.data[,mediator] <- factor(y.data[,mediator])
-  }
-  
-  # Factor treatment indicator
-  isFactorT.m <- is.factor(m.data[,treat])
-  isFactorT.y <- is.factor(y.data[,treat])
-  if(isFactorT.m != isFactorT.y){
-    stop("treatment variable types differ in mediator and outcome models")
-  } else {
-    isFactorT <- isFactorT.y
-  }
-  
-  if(isFactorT){
-    t.levels <- levels(y.data[,treat])
-    if(treat.value %in% t.levels & control.value %in% t.levels){
-      cat.0 <- control.value
-      cat.1 <- treat.value
-    } else {
-      cat.0 <- t.levels[1]
-      cat.1 <- t.levels[2]
-      warning("treatment and control values do not match factor levels; using ", cat.0, " and ", cat.1, " as control and treatment, respectively")
-    }
-  } else {
-    cat.0 <- control.value
-    cat.1 <- treat.value
   }
   
   # Factor mediator indicator
@@ -849,7 +1008,11 @@ mediate <- function(model.m, model.y, sims = 1000,
         scalesim.m <- FALSE
       }
       
-      if(isOrdered.m){
+      if(isFixest.m){
+          MModel.var.cov <- fixest_vcov_mat(model.m, robustSE = robustSE,
+                                            cluster = cluster,
+                                            eval_rows = samp.m$eval_rows)
+      } else if(isOrdered.m){
           if(is.null(model.m$Hess)){
               cat("Mediator model object does not contain 'Hessian';")
           }
@@ -889,7 +1052,11 @@ mediate <- function(model.m, model.y, sims = 1000,
         scalesim.y <- FALSE
       }
       
-      if(isRq.y){
+      if(isFixest.y){
+          YModel.var.cov <- fixest_vcov_mat(model.y, robustSE = robustSE,
+                                            cluster = cluster,
+                                            eval_rows = samp.y$eval_rows)
+      } else if(isRq.y){
           YModel.var.cov <- summary(model.y, covariance=TRUE)$cov
       } else if(isSurvreg.y){
           YModel.var.cov <- vcov(model.y)
@@ -972,37 +1139,61 @@ mediate <- function(model.m, model.y, sims = 1000,
       #####################################
       ##  Mediator Predictions
       #####################################
-      ### number of observations are different when group-level mediator is used
-      if(isMer.y & !isMer.m){
+      ### number of observations are different when group-level mediator or lagged outcome is used
+      if((isMer.y & !isMer.m) || isGroupMed.fx || isPanelLag.fx){
         n <- n.m
       }
       
       pred.data.t <- pred.data.c <- m.data
       
-      if(isFactorT){
-        pred.data.t[,treat] <- factor(cat.1, levels = t.levels)
-        pred.data.c[,treat] <- factor(cat.0, levels = t.levels)
-      } else {
-        pred.data.t[,treat] <- cat.1
-        pred.data.c[,treat] <- cat.0
+      if(!isIntTreat){
+        if(isFactorT){
+          pred.data.t[,treat] <- factor(cat.1, levels = t.levels)
+          pred.data.c[,treat] <- factor(cat.0, levels = t.levels)
+        } else {
+          pred.data.t[,treat] <- cat.1
+          pred.data.c[,treat] <- cat.0
+        }
       }
 
       if(!is.null(covariates)){
         for(p in 1:length(covariates)){
           vl <- names(covariates[p])
-          if(is.factor(pred.data.t[,vl])){
-            pred.data.t[,vl] <- pred.data.c[,vl] <- factor(covariates[[p]], levels = levels(m.data[,vl]))
-          } else {
-            pred.data.t[,vl] <- pred.data.c[,vl] <- covariates[[p]]
+          if(vl %in% names(pred.data.t)){
+            if(is.factor(pred.data.t[,vl])){
+              pred.data.t[,vl] <- pred.data.c[,vl] <- factor(covariates[[p]], levels = levels(m.data[,vl]))
+            } else {
+              pred.data.t[,vl] <- pred.data.c[,vl] <- covariates[[p]]
+            }
           }
         }
       }
       
-      mmat.t <- model.matrix(terms(model.m), data=pred.data.t)
-      mmat.c <- model.matrix(terms(model.m), data=pred.data.c)
+      prep_m <- NULL
+      if(!isFixest.m){
+        mmat.t <- model.matrix(terms(model.m), data=pred.data.t)
+        mmat.c <- model.matrix(terms(model.m), data=pred.data.c)
+      }
       
+      ### Case I-1-0: fixest Mediator (feols or fepois)
+      if(isFixest.m){
+        prep_m <- fixest_prep_mediator(model.m, pred.data.t, pred.data.c, samp.m,
+                                       treat = treat, covariates = covariates,
+                                       treat_spec = treat_spec.m,
+                                       cat.1 = cat.1, cat.0 = cat.0,
+                                       panel.m = panel.m, m.data = m.data,
+                                       isFactorT = isFactorT,
+                                       t.levels = if(isFactorT) t.levels else NULL)
+        if(!is.null(panel.m)) rm(panel.m)
+        if(!isFixest.y || isMer.m){
+          mb_m <- fixest_draw_mediator_batch(prep_m, MModel)
+          PredictM1 <- mb_m$M1
+          PredictM0 <- mb_m$M0
+          rm(mb_m)
+          prep_m <- NULL
+        }
       ### Case I-1-a: GLM Mediator
-      if(isGlm.m){
+      } else if(isGlm.m){
         muM1 <- model.m$family$linkinv(tcrossprod(MModel, mmat.t))
         muM0 <- model.m$family$linkinv(tcrossprod(MModel, mmat.c))
         
@@ -1237,15 +1428,80 @@ mediate <- function(model.m, model.y, sims = 1000,
         PredictM0 <- v0
       }
       
-      rm(mmat.t, mmat.c)
+      if(!isFixest.m){
+        rm(mmat.t, mmat.c)
+      }
       
       #####################################
       ##  Outcome Predictions
       #####################################
-      ### number of observations are different when group-level mediator is used
-      if(isMer.y & !isMer.m){
+      ### number of observations are different when group-level mediator or lagged outcome is used
+      if((isMer.y & !isMer.m) || isGroupMed.fx || isPanelLag.fx){
         n <- n.y
       }
+      if(isGroupMed.fx && !isFixest.y){
+        PredictM1 <- PredictM1[, grp_map$map_m_to_y, drop = FALSE]
+        PredictM0 <- PredictM0[, grp_map$map_m_to_y, drop = FALSE]
+      }
+
+      if(isFixest.y && !isMer.m){
+        fx_out <- fixest_sim_outcome_effects(
+          model.y = model.y, YModel = YModel, y.data = y.data, samp.y = samp.y,
+          weights = weights, treat = treat, mediator = mediator,
+          covariates = covariates, control = control,
+          isFactorT = isFactorT, t.levels = if(isFactorT) t.levels else NULL,
+          cat.0 = cat.0, cat.1 = cat.1,
+          isFactorM = isFactorM, m.levels = if(isFactorM) m.levels else NULL,
+          m = m, isOrdered.m = isOrdered.m,
+          treat_spec.y = treat_spec.y,
+          map_m_to_y = if(isGroupMed.fx) grp_map$map_m_to_y else NULL,
+          panel.y = panel.y,
+          samp.m = samp.m,
+          grp_map = grp_map,
+          m.data = m.data,
+          PredictM1 = if(is.null(prep_m)) PredictM1 else NULL,
+          PredictM0 = if(is.null(prep_m)) PredictM0 else NULL,
+          prep_m = prep_m, MModel = if(!is.null(prep_m)) MModel else NULL,
+          return_full_array = FALSE
+        )
+        delta.1 <- fx_out$delta.1
+        delta.0 <- fx_out$delta.0
+        zeta.1 <- fx_out$zeta.1
+        zeta.0 <- fx_out$zeta.0
+        rm(fx_out, YModel, MModel)
+        if(!is.null(panel.y)) rm(panel.y)
+        if(!is.null(prep_m)) rm(prep_m) else rm(PredictM1, PredictM0)
+      } else if(isFixest.y && isMer.m){
+        effects.tmp <- fixest_sim_outcome_effects(
+          model.y = model.y, YModel = YModel, y.data = y.data, samp.y = samp.y,
+          weights = weights, treat = treat, mediator = mediator,
+          covariates = covariates, control = control,
+          isFactorT = isFactorT, t.levels = if(isFactorT) t.levels else NULL,
+          cat.0 = cat.0, cat.1 = cat.1,
+          isFactorM = isFactorM, m.levels = if(isFactorM) m.levels else NULL,
+          m = m, isOrdered.m = isOrdered.m,
+          treat_spec.y = treat_spec.y,
+          map_m_to_y = if(isGroupMed.fx) grp_map$map_m_to_y else NULL,
+          panel.y = panel.y,
+          samp.m = samp.m,
+          grp_map = grp_map,
+          m.data = m.data,
+          PredictM1 = PredictM1, PredictM0 = PredictM0,
+          return_full_array = TRUE
+        )
+        if(!is.null(panel.y)) rm(panel.y)
+        rm(PredictM1, PredictM0, MModel.ranef.sim)
+        et1<-effects.tmp[,,1] ### mediation effect (1)
+        et2<-effects.tmp[,,2] ### mediation effect (0)
+        et3<-effects.tmp[,,3] ### direct effect (1)
+        et4<-effects.tmp[,,4] ### direct effect (0)
+        
+        delta.1 <- t(as.matrix(apply(et1, 2, weighted.mean, w=weights)))
+        delta.0 <- t(as.matrix(apply(et2, 2, weighted.mean, w=weights)))
+        zeta.1 <- t(as.matrix(apply(et3, 2, weighted.mean, w=weights)))
+        zeta.0 <- t(as.matrix(apply(et4, 2, weighted.mean, w=weights)))
+        rm(effects.tmp)
+      } else {
 
       effects.tmp <- array(NA, dim = c(n, sims, 4))
 
@@ -1428,6 +1684,7 @@ mediate <- function(model.m, model.y, sims = 1000,
       zeta.1 <- t(as.matrix(apply(et3, 2, weighted.mean, w=weights)))
       zeta.0 <- t(as.matrix(apply(et4, 2, weighted.mean, w=weights)))
       rm(effects.tmp)
+      }  # end non-fixest outcome predictions
       
       tau <- (zeta.1 + delta.0 + zeta.0 + delta.1)/2
       nu.0 <- delta.0/tau
@@ -1436,13 +1693,13 @@ mediate <- function(model.m, model.y, sims = 1000,
       zeta.avg <- (zeta.1 + zeta.0)/2
       nu.avg <- (nu.1 + nu.0)/2
       
-      d0 <- mean(delta.0)			# mediation effect
-      d1 <- mean(delta.1)
-      z1 <- mean(zeta.1)			# direct effect
-      z0 <- mean(zeta.0)
-      tau.coef <- mean(tau)	  	        # total effect
-      n0 <- median(nu.0)
-      n1 <- median(nu.1)
+      d0 <- mean(delta.0, na.rm = TRUE)			# mediation effect
+      d1 <- mean(delta.1, na.rm = TRUE)
+      z1 <- mean(zeta.1, na.rm = TRUE)			# direct effect
+      z0 <- mean(zeta.0, na.rm = TRUE)
+      tau.coef <- mean(tau, na.rm = TRUE)	  	        # total effect
+      n0 <- median(nu.0, na.rm = TRUE)
+      n1 <- median(nu.1, na.rm = TRUE)
       d.avg <- (d0 + d1)/2
       z.avg <- (z0 + z1)/2
       n.avg <- (n0 + n1)/2
@@ -1499,6 +1756,10 @@ mediate <- function(model.m, model.y, sims = 1000,
       if(isMer.m | isMer.y){
         stop("'boot' must be 'FALSE' for models used")
       }
+      if(isPanelLag.m.fx || isPanelLag.fx){
+        stop("nonparametric bootstrap (boot = TRUE) is not supported for fixest models with panel lag/lead operators l()/f(); use boot = FALSE with clustered or panel vcov",
+             call. = FALSE)
+      }
       
       Call.M <- getCall(model.m)
       Call.Y <- getCall(model.y)
@@ -1524,24 +1785,55 @@ mediate <- function(model.m, model.y, sims = 1000,
       # Bootstrap QoI
       message("Running nonparametric bootstrap\n")
 
-      # Make objects available to med.fun
-      environment(med.fun) <- environment()
+      if(isGroupMed.fx){
+        y_rows_by_grp <- split(seq_len(n.y), factor(grp_map$map_m_to_y, levels = seq_len(n.m)))
+        grp_stat <- function(data, index) {
+          fixest_boot_group_stat(
+            m.data = data, index = index, y.data = y.data,
+            y_rows_by_grp = y_rows_by_grp, map_m_to_y = grp_map$map_m_to_y,
+            model.m = model.m, model.y = model.y,
+            isFeols.m = isFeols.m, isFepois.m = isFepois.m,
+            isFixest.m = isFixest.m, isFixest.y = isFixest.y,
+            isGlm.m = isGlm.m, isLm.m = isLm.m,
+            FamilyM = if(exists("FamilyM")) FamilyM else NULL,
+            weights = weights, treat = treat, mediator = mediator,
+            covariates = covariates, control = control,
+            isFactorT = isFactorT, t.levels = if(isFactorT) t.levels else NULL,
+            cat.0 = cat.0, cat.1 = cat.1,
+            isFactorM = isFactorM, m.levels = if(isFactorM) m.levels else NULL,
+            m = m, treat_spec.m = treat_spec.m, treat_spec.y = treat_spec.y
+          )
+        }
+        D <- boot::boot(data = m.data,
+                        statistic = grp_stat,
+                        R = sims,
+                        sim = "ordinary",
+                        ...)
+        delta.1 <- D$t[, 1, drop = FALSE]
+        delta.0 <- D$t[, 2, drop = FALSE]
+        zeta.1 <- D$t[, 3, drop = FALSE]
+        zeta.0 <- D$t[, 4, drop = FALSE]
+        D <- grp_stat(data = m.data, index = seq_len(n.m))
+      } else {
+        # Make objects available to med.fun
+        environment(med.fun) <- environment()
 
-      D <- boot::boot(data = y.data, 
-                      statistic = med.fun, 
-                      R = sims,
-                      sim = "ordinary",
-                      m.data = m.data,
-                      ...)
+        D <- boot::boot(data = y.data, 
+                        statistic = med.fun, 
+                        R = sims,
+                        sim = "ordinary",
+                        m.data = m.data,
+                        ...)
 
-      # drop = F to maintain column as matrix for backward-compatibility
-      delta.1 <- D$t[, 1, drop = FALSE] 
-      delta.0 <- D$t[, 2, drop = FALSE] 
-      zeta.1 <- D$t[, 3, drop = FALSE] 
-      zeta.0 <- D$t[, 4, drop = FALSE] 
+        # drop = F to maintain column as matrix for backward-compatibility
+        delta.1 <- D$t[, 1, drop = FALSE] 
+        delta.0 <- D$t[, 2, drop = FALSE] 
+        zeta.1 <- D$t[, 3, drop = FALSE] 
+        zeta.0 <- D$t[, 4, drop = FALSE] 
 
-      # Generate QoIs for actual sample
-      D <- med.fun(y.data = y.data, m.data = m.data, index = 1:n)
+        # Generate QoIs for actual sample
+        D <- med.fun(y.data = y.data, m.data = m.data, index = 1:n)
+      }
       d1 <- D["d1"]
       d0 <- D["d0"]
       z1 <- D["z1"]
@@ -1671,6 +1963,9 @@ mediate <- function(model.m, model.y, sims = 1000,
     # Detect whether models include T-M interaction
     INT <- paste(treat,mediator,sep=":") %in% attr(terms(model.y),"term.labels") |
       paste(mediator,treat,sep=":") %in% attr(terms(model.y),"term.labels")
+    if(!INT & isFixest.y){
+      INT <- fixest_has_tm_interaction(model.y, treat_spec.y, mediator)
+    }
     if(!INT & isGam.y){
       INT <- !isTRUE(all.equal(d0, d1))  # if gam, determine empirically
     }
@@ -1814,6 +2109,10 @@ mediate <- function(model.m, model.y, sims = 1000,
     if(isMer.m){
       stop("merMod class is not supported for ordered outcome")
     }
+    if(isPanelLag.m.fx){
+      stop("nonparametric bootstrap (boot = TRUE) is not supported for fixest models with panel lag/lead operators l()/f()",
+           call. = FALSE)
+    }
     
     n.ycat <- length(unique(model.response(y.data)))
        
@@ -1939,54 +2238,61 @@ mediate <- function(model.m, model.y, sims = 1000,
 ##################################################################
 med.fun <- function(y.data, index, m.data) {
           
-  if(isSurvreg.m){
-    mname <- names(m.data)[1]
-    nc <- nchar(mediator)
-    eventname <- substr(mname, 5 + nc + 3, nchar(mname) - 1)
-    if(nchar(eventname) == 0){
-      m.data.tmp <- data.frame(m.data,
-                               as.numeric(m.data[,1L][,1L]))
-      names(m.data.tmp)[c(1L, ncol(m.data)+1)] <- c(mname, mediator)
-    } else {
-      m.data.tmp <- data.frame(m.data,
-                               as.numeric(m.data[,1L][,1L]),
-                               as.numeric(model.m$y[,2]))
-      names(m.data.tmp)[c(1L, ncol(m.data)+(1:2))] <- c(mname, mediator, eventname)
-    }
-    Call.M$data <- m.data.tmp[index,]
+  if(isFixest.m){
+    new.fit.M <- fixest_refit_boot(model.m, m.data, index)
   } else {
-    Call.M$data <- m.data[index,]
+    if(isSurvreg.m){
+      mname <- names(m.data)[1]
+      nc <- nchar(mediator)
+      eventname <- substr(mname, 5 + nc + 3, nchar(mname) - 1)
+      if(nchar(eventname) == 0){
+        m.data.tmp <- data.frame(m.data,
+                                 as.numeric(m.data[,1L][,1L]))
+        names(m.data.tmp)[c(1L, ncol(m.data)+1)] <- c(mname, mediator)
+      } else {
+        m.data.tmp <- data.frame(m.data,
+                                 as.numeric(m.data[,1L][,1L]),
+                                 as.numeric(model.m$y[,2]))
+        names(m.data.tmp)[c(1L, ncol(m.data)+(1:2))] <- c(mname, mediator, eventname)
+      }
+      Call.M$data <- m.data.tmp[index,]
+    } else {
+      Call.M$data <- m.data[index,]
+    }
+    Call.M$weights <- m.data[index,"(weights)"]
+    new.fit.M <- NULL
   }
   
-  if(isSurvreg.y){
-    yname <- names(y.data)[1]
-    nc <- nchar(outcome)
-    eventname <- substr(yname, 5 + nc + 3, nchar(yname) - 1)
-    if(nchar(eventname) == 0){
-      y.data.tmp <- data.frame(y.data,
-                               as.numeric(y.data[,1L][,1L]))
-      names(y.data.tmp)[c(1L, ncol(y.data)+1)] <- c(yname, outcome)
-    } else {
-      y.data.tmp <- data.frame(y.data,
-                               as.numeric(y.data[,1L][,1L]),
-                               as.numeric(model.y$y[,2]))
-      names(y.data.tmp)[c(1L, ncol(y.data)+(1:2))] <- c(yname, outcome, eventname)
-    }
-    Call.Y$data <- y.data.tmp[index,]
+  if(isFixest.y){
+    new.fit.Y <- fixest_refit_boot(model.y, y.data, index)
   } else {
-    Call.Y$data <- y.data[index,]
+    if(isSurvreg.y){
+      yname <- names(y.data)[1]
+      nc <- nchar(outcome)
+      eventname <- substr(yname, 5 + nc + 3, nchar(yname) - 1)
+      if(nchar(eventname) == 0){
+        y.data.tmp <- data.frame(y.data,
+                                 as.numeric(y.data[,1L][,1L]))
+        names(y.data.tmp)[c(1L, ncol(y.data)+1)] <- c(yname, outcome)
+      } else {
+        y.data.tmp <- data.frame(y.data,
+                                 as.numeric(y.data[,1L][,1L]),
+                                 as.numeric(model.y$y[,2]))
+        names(y.data.tmp)[c(1L, ncol(y.data)+(1:2))] <- c(yname, outcome, eventname)
+      }
+      Call.Y$data <- y.data.tmp[index,]
+    } else {
+      Call.Y$data <- y.data[index,]
+    }
+    Call.Y$weights  <- y.data[index,"(weights)"]
+    new.fit.Y <- NULL
   }
-  
-  Call.M$weights <- m.data[index,"(weights)"]
-  Call.Y$weights  <- y.data[index,"(weights)"]
   
   if(isOrdered.m && length(unique(y.data[index,mediator])) != m){
     stop("insufficient variation on mediator")
   }
   
   # Refit Models with Resampled Data
-  new.fit.M <- NULL
-  new.fit.Y <- NULL
 
   if (use_speed) {
     if (isGlm.m) 
@@ -2023,27 +2329,49 @@ med.fun <- function(y.data, index, m.data) {
   #####################################
   pred.data.t <- pred.data.c <- m.data
   
-  if(isFactorT){
-    pred.data.t[,treat] <- factor(cat.1, levels = t.levels)
-    pred.data.c[,treat] <- factor(cat.0, levels = t.levels)
-  } else {
-    pred.data.t[,treat] <- cat.1
-    pred.data.c[,treat] <- cat.0
+  if(!isIntTreat){
+    if(isFactorT){
+      pred.data.t[,treat] <- factor(cat.1, levels = t.levels)
+      pred.data.c[,treat] <- factor(cat.0, levels = t.levels)
+    } else {
+      pred.data.t[,treat] <- cat.1
+      pred.data.c[,treat] <- cat.0
+    }
   }
   
   if(!is.null(covariates)){
     for(p in 1:length(covariates)){
       vl <- names(covariates[p])
-      if(is.factor(pred.data.t[,vl])){
-        pred.data.t[,vl] <- pred.data.c[,vl] <- factor(covariates[[p]], levels = levels(m.data[,vl]))
-      } else {
-        pred.data.t[,vl] <- pred.data.c[,vl] <- covariates[[p]]
+      if(vl %in% names(pred.data.t)){
+        if(is.factor(pred.data.t[,vl])){
+          pred.data.t[,vl] <- pred.data.c[,vl] <- factor(covariates[[p]], levels = levels(m.data[,vl]))
+        } else {
+          pred.data.t[,vl] <- pred.data.c[,vl] <- covariates[[p]]
+        }
       }
     }
   }
   
+  ### Case I-2-0: fixest Mediator (feols or fepois)
+  if(isFeols.m){
+    sigma <- stats::sigma(new.fit.M)
+    error <- rnorm(n, mean=0, sd=sigma)
+    PredictM1 <- fixest_predict_boot(new.fit.M, m.data[index, , drop = FALSE], pred.data.t,
+                                     treat_spec = treat_spec.m, treat_val = cat.1) + error
+    PredictM0 <- fixest_predict_boot(new.fit.M, m.data[index, , drop = FALSE], pred.data.c,
+                                     treat_spec = treat_spec.m, treat_val = cat.0) + error
+    rm(error)
+  } else if(isFepois.m){
+    muM1 <- fixest_predict_boot(new.fit.M, m.data[index, , drop = FALSE], pred.data.t,
+                                treat_spec = treat_spec.m, treat_val = cat.1)
+    muM0 <- fixest_predict_boot(new.fit.M, m.data[index, , drop = FALSE], pred.data.c,
+                                treat_spec = treat_spec.m, treat_val = cat.0)
+    PredictM1 <- PredictM0 <- rep(NA_real_, n)
+    ok1 <- !is.na(muM1); ok0 <- !is.na(muM0)
+    if(any(ok1)) PredictM1[ok1] <- rpois(sum(ok1), lambda = muM1[ok1])
+    if(any(ok0)) PredictM0[ok0] <- rpois(sum(ok0), lambda = muM0[ok0])
   ### Case I-2-a: GLM Mediator (including GAMs)
-  if(isGlm.m){
+  } else if(isGlm.m){
     
     muM1 <- predict(new.fit.M, type="response", newdata=pred.data.t)
     muM0 <- predict(new.fit.M, type="response", newdata=pred.data.c)
@@ -2165,19 +2493,21 @@ med.fun <- function(y.data, index, m.data) {
     cat.c <- ifelse(tt[2], cat.1, cat.0)
     cat.t.ctrl <- ifelse(tt[1], cat.0, cat.1)
     cat.c.ctrl <- ifelse(tt[2], cat.0, cat.1)
-    if(isFactorT){
-      pred.data.t[,treat] <- factor(cat.t, levels = t.levels)
-      pred.data.c[,treat] <- factor(cat.c, levels = t.levels)
-      if(!is.null(control)){
-        pred.data.t[,control] <- factor(cat.t.ctrl, levels = t.levels)
-        pred.data.c[,control] <- factor(cat.c.ctrl, levels = t.levels)
-      }
-    } else {
-      pred.data.t[,treat] <- cat.t
-      pred.data.c[,treat] <- cat.c
-      if(!is.null(control)){
-        pred.data.t[,control] <- cat.t.ctrl
-        pred.data.c[,control] <- cat.c.ctrl
+    if(!isIntTreat){
+      if(isFactorT){
+        pred.data.t[,treat] <- factor(cat.t, levels = t.levels)
+        pred.data.c[,treat] <- factor(cat.c, levels = t.levels)
+        if(!is.null(control)){
+          pred.data.t[,control] <- factor(cat.t.ctrl, levels = t.levels)
+          pred.data.c[,control] <- factor(cat.c.ctrl, levels = t.levels)
+        }
+      } else {
+        pred.data.t[,treat] <- cat.t
+        pred.data.c[,treat] <- cat.c
+        if(!is.null(control)){
+          pred.data.t[,control] <- cat.t.ctrl
+          pred.data.c[,control] <- cat.c.ctrl
+        }
       }
     }
     
@@ -2194,7 +2524,14 @@ med.fun <- function(y.data, index, m.data) {
       pred.data.c[,mediator] <- PredictMc
     }
     
-    if(isRq.y){
+    if(isFixest.y){
+      pr.1 <- fixest_predict_boot(new.fit.Y, y.data[index, , drop = FALSE],
+                                  pred.data.t, mediator_col = mediator,
+                                  treat_spec = treat_spec.y, treat_val = cat.t)
+      pr.0 <- fixest_predict_boot(new.fit.Y, y.data[index, , drop = FALSE],
+                                  pred.data.c, mediator_col = mediator,
+                                  treat_spec = treat_spec.y, treat_val = cat.c)
+    } else if(isRq.y){
       pr.1 <- predict(new.fit.Y, type="response",
                       newdata=pred.data.t, interval="none")
       pr.0 <- predict(new.fit.Y, type="response",
@@ -2212,10 +2549,17 @@ med.fun <- function(y.data, index, m.data) {
   }
   
   # Compute all QoIs
-  d1 <- weighted.mean(effects.tmp[,1], weights)
-  d0 <- weighted.mean(effects.tmp[,2], weights)
-  z1 <- weighted.mean(effects.tmp[,3], weights)
-  z0 <- weighted.mean(effects.tmp[,4], weights)
+  if(isFixest.m || isFixest.y){
+    d1 <- fixest_wmean_na(effects.tmp[,1], weights)
+    d0 <- fixest_wmean_na(effects.tmp[,2], weights)
+    z1 <- fixest_wmean_na(effects.tmp[,3], weights)
+    z0 <- fixest_wmean_na(effects.tmp[,4], weights)
+  } else {
+    d1 <- weighted.mean(effects.tmp[,1], weights)
+    d0 <- weighted.mean(effects.tmp[,2], weights)
+    z1 <- weighted.mean(effects.tmp[,3], weights)
+    z0 <- weighted.mean(effects.tmp[,4], weights)
+  }
   
   c(d1 = d1, d0 = d0, z1 = z1, z0 = z0)
 }
@@ -2225,35 +2569,39 @@ med.fun.ordered <- function(y.data, index, m.data) {
   Call.M <- model.m$call
   Call.Y <- model.y$call
   
-  if(isSurvreg.m){
-    if(ncol(model.m$y) > 2){
-      stop("unsupported censoring type")
-    }
-    mname <- names(m.data)[1]
-    if(substr(mname, 1, 4) != "Surv"){
-      stop("refit the survival model with `Surv' used directly in model formula")
-    }
-    nc <- nchar(mediator)
-    eventname <- substr(mname, 5 + nc + 3, nchar(mname) - 1)
-    if(nchar(eventname) == 0){
-      m.data.tmp <- data.frame(m.data,
-                               as.numeric(m.data[,1L][,1L]))
-      names(m.data.tmp)[c(1L, ncol(m.data)+1)] <- c(mname, mediator)
-    } else {
-      m.data.tmp <- data.frame(m.data,
-                               as.numeric(m.data[,1L][,1L]),
-                               as.numeric(model.m$y[,2]))
-      names(m.data.tmp)[c(1L, ncol(m.data)+(1:2))] <- c(mname, mediator, eventname)
-    }
-    Call.M$data <- m.data.tmp[index,]
+  if(isFixest.m){
+    new.fit.M <- fixest_refit_boot(model.m, m.data, index)
   } else {
-    Call.M$data <- m.data[index,]
+    if(isSurvreg.m){
+      if(ncol(model.m$y) > 2){
+        stop("unsupported censoring type")
+      }
+      mname <- names(m.data)[1]
+      if(substr(mname, 1, 4) != "Surv"){
+        stop("refit the survival model with `Surv' used directly in model formula")
+      }
+      nc <- nchar(mediator)
+      eventname <- substr(mname, 5 + nc + 3, nchar(mname) - 1)
+      if(nchar(eventname) == 0){
+        m.data.tmp <- data.frame(m.data,
+                                 as.numeric(m.data[,1L][,1L]))
+        names(m.data.tmp)[c(1L, ncol(m.data)+1)] <- c(mname, mediator)
+      } else {
+        m.data.tmp <- data.frame(m.data,
+                                 as.numeric(m.data[,1L][,1L]),
+                                 as.numeric(model.m$y[,2]))
+        names(m.data.tmp)[c(1L, ncol(m.data)+(1:2))] <- c(mname, mediator, eventname)
+      }
+      Call.M$data <- m.data.tmp[index,]
+    } else {
+      Call.M$data <- m.data[index,]
+    }
+    Call.M$weights <- m.data[index,"(weights)"]
+    new.fit.M <- eval.parent(Call.M)
   }
   
   Call.Y$data <- y.data[index,]
-  Call.M$weights <- m.data[index,"(weights)"]
   Call.Y$weights  <- y.data[index,"(weights)"]
-  new.fit.M <- eval.parent(Call.M)
   new.fit.Y <- eval.parent(Call.Y)
   
   if(isOrdered.m && length(unique(y.data[index,mediator]))!=m){
@@ -2290,8 +2638,22 @@ med.fun.ordered <- function(y.data, index, m.data) {
     }
   }
   
+  ### Case II-0: fixest Mediator (feols or fepois)
+  if(isFeols.m){
+    sigma <- stats::sigma(new.fit.M)
+    error <- rnorm(n, mean=0, sd=sigma)
+    PredictM1 <- fixest_predict_boot(new.fit.M, m.data[index, , drop = FALSE], pred.data.t) + error
+    PredictM0 <- fixest_predict_boot(new.fit.M, m.data[index, , drop = FALSE], pred.data.c) + error
+    rm(error)
+  } else if(isFepois.m){
+    muM1 <- fixest_predict_boot(new.fit.M, m.data[index, , drop = FALSE], pred.data.t)
+    muM0 <- fixest_predict_boot(new.fit.M, m.data[index, , drop = FALSE], pred.data.c)
+    PredictM1 <- PredictM0 <- rep(NA_real_, n)
+    ok1 <- !is.na(muM1); ok0 <- !is.na(muM0)
+    if(any(ok1)) PredictM1[ok1] <- rpois(sum(ok1), lambda = muM1[ok1])
+    if(any(ok0)) PredictM0[ok0] <- rpois(sum(ok0), lambda = muM0[ok0])
   ### Case II-a: GLM Mediator (including GAMs)
-  if(isGlm.m){
+  } else if(isGlm.m){
     
     muM1 <- predict(new.fit.M, type="response", newdata=pred.data.t)
     muM0 <- predict(new.fit.M, type="response", newdata=pred.data.c)
@@ -2446,10 +2808,17 @@ med.fun.ordered <- function(y.data, index, m.data) {
   }
   
   # Compute all QoIs
-  d1 <- apply(effects.tmp[,,1], 2, weighted.mean, w=weights)
-  d0 <- apply(effects.tmp[,,2], 2, weighted.mean, w=weights)
-  z1 <- apply(effects.tmp[,,3], 2, weighted.mean, w=weights)
-  z0 <- apply(effects.tmp[,,4], 2, weighted.mean, w=weights)
+  if(isFixest.m){
+    d1 <- apply(effects.tmp[,,1], 2, fixest_wmean_na, w=weights)
+    d0 <- apply(effects.tmp[,,2], 2, fixest_wmean_na, w=weights)
+    z1 <- apply(effects.tmp[,,3], 2, fixest_wmean_na, w=weights)
+    z0 <- apply(effects.tmp[,,4], 2, fixest_wmean_na, w=weights)
+  } else {
+    d1 <- apply(effects.tmp[,,1], 2, weighted.mean, w=weights)
+    d0 <- apply(effects.tmp[,,2], 2, weighted.mean, w=weights)
+    z1 <- apply(effects.tmp[,,3], 2, weighted.mean, w=weights)
+    z0 <- apply(effects.tmp[,,4], 2, weighted.mean, w=weights)
+  }
 
   c(d1 = d1, d0 = d0, z1 = z1, z0 = z0)
 }
@@ -2543,6 +2912,7 @@ print.summary.mediate <- function(x, ...){
   }
   
   isLinear.y <- (	(class(x$model.y)[1] %in% c("lm", "rq")) ||
+                    is_fixest_feols(x$model.y) ||
                     (inherits(x$model.y, "glm") &&
                        x$model.y$family$family == "gaussian" &&
                        x$model.y$family$link == "identity") ||
@@ -2705,6 +3075,7 @@ print.summary.mediate.mer <- function(x,...){
   cat("Output Based on Overall Averages Across Groups","\n\n")
   
   isLinear.y <- (	(class(x$model.y)[1] %in% c("lm", "rq")) || # lm or quantile
+                    is_fixest_feols(x$model.y) ||                   # feols
                     (inherits(x$model.y, "glm") &&
                        x$model.y$family$family == "gaussian" &&
                        x$model.y$family$link == "identity") ||      # glm normal
@@ -2784,6 +3155,7 @@ print.summary.mediate.mer.2 <- function(x,...){
   }
   
   isLinear.y <- (	(class(x$model.y)[1] %in% c("lm", "rq")) || # lm or quantile
+                    is_fixest_feols(x$model.y) ||                   # feols
                     (inherits(x$model.y, "glm") &&
                        x$model.y$family$family == "gaussian" &&
                        x$model.y$family$link == "identity") ||      # glm normal
@@ -2941,6 +3313,7 @@ print.summary.mediate.mer.3 <- function(x,...){
   }
   G<-length(gname)
   isLinear.y <- (	(class(x$model.y)[1] %in% c("lm", "rq")) || # lm or quantile
+                    is_fixest_feols(x$model.y) ||                   # feols
                     (inherits(x$model.y, "glm") &&
                        x$model.y$family$family == "gaussian" &&
                        x$model.y$family$link == "identity") ||      # glm normal
@@ -3155,6 +3528,7 @@ plot.mediate <- function(x, treatment = NULL, labels = NULL,
                          col = "black", ...){
   # Determine which graph to plot
   isLinear.y <- (	(class(x$model.y)[1] %in% c("lm", "rq")) ||
+                    is_fixest_feols(x$model.y) ||
                     (inherits(x$model.y, "glm") &&
                        x$model.y$family$family == "gaussian" &&
                        x$model.y$family$link == "identity") ||
@@ -3193,6 +3567,25 @@ plot.mediate <- function(x, treatment = NULL, labels = NULL,
       xlim <- param$range.1 * 1.2
     } else {
       xlim <- param$range.0 * 1.2
+    }
+    if(any(!is.finite(xlim))){
+      cand <- c(
+        if(1 %in% treatment) c(if(IND) c(x$d1, x$d1.ci), if(DIR) c(x$z1, x$z1.ci)),
+        if(0 %in% treatment) c(if(IND) c(x$d0, x$d0.ci), if(DIR) c(x$z0, x$z0.ci)),
+        if(TOT) c(x$tau.coef, x$tau.ci)
+      )
+      cand <- cand[is.finite(cand)]
+      if(length(cand) == 0L){
+        stop("cannot plot mediate object: confidence interval bounds and point estimates are non-finite (NA/NaN/Inf); inspect summary(x)",
+             call. = FALSE)
+      }
+      warning("non-finite confidence interval bounds were omitted when computing plot limits",
+              call. = FALSE)
+      xlim <- range(cand) * 1.2
+    }
+    if(xlim[1L] == xlim[2L]){
+      pad <- if(xlim[1L] == 0) 0.5 else abs(xlim[1L]) * 0.2
+      xlim <- xlim + c(-pad, pad)
     }
   }
   
@@ -3364,6 +3757,7 @@ plot.mediate.mer <- function(x, treatment = NULL, group.plots = FALSE,
   param <- plot_process.mer(x)
   
   isLinear.y <- (	(class(x$model.y)[1] %in% c("lm", "rq")) || # lm or quantile
+                    is_fixest_feols(x$model.y) ||                   # feols
                     (inherits(x$model.y, "glm") &&
                        x$model.y$family$family == "gaussian" &&
                        x$model.y$family$link == "identity") ||      # glm normal
@@ -3693,7 +4087,9 @@ plot.mediate.order <- function(x, treatment = NULL,
 
 pval <- function(x, xhat){
   ## Compute p-values
-  if (xhat == 0) out <- 1
+  if (length(xhat) == 0L || is.na(xhat) || is.nan(xhat)) return(NA_real_)
+  x <- x[is.finite(x)]
+  if (length(x) == 0L || xhat == 0) out <- 1
   else {
     out <- 2 * min(sum(x > 0), sum(x < 0)) / length(x)
   }

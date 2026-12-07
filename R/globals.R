@@ -8,10 +8,11 @@
 
 if(getRversion() >= "2.15.1") {
   utils::globalVariables(c("FamilyM", "cat.0", "cat.1", "control", "covariates", 
-                           "isFactorM", "isFactorT", "isGlm.m", "isGlm.y", 
-                           "isLm.m", "isLm.y", "isOrdered.m", "isRq.m", 
-                           "isRq.y", "isSurvreg.m", "isSurvreg.y", "m",
+                           "isFactorM", "isFactorT", "isFeols.m", "isFepois.m",
+                           "isFixest.m", "isFixest.y", "isGlm.m", "isGlm.y",
+                           "isIntTreat", "isLm.m", "isLm.y", "isOrdered.m",
+                           "isRq.m", "isRq.y", "isSurvreg.m", "isSurvreg.y", "m",
                            "m.levels", "mediator", "model.m", "model.y", "n", 
-                           "n.ycat", "outcome", "t.levels", "treat", 
-                           "use_speed"))
+                           "n.ycat", "outcome", "t.levels", "treat",
+                           "treat_spec.m", "treat_spec.y", "use_speed"))
 }
